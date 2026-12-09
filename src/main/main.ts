@@ -83,6 +83,15 @@ protocol.registerSchemesAsPrivileged([
 // Profil isolé (tests / développement) : MINUTE_PROFILE_DIR=… npm start
 if (process.env.MINUTE_PROFILE_DIR) app.setPath('userData', process.env.MINUTE_PROFILE_DIR);
 
+/** Une ligne datée dans userData/minute.log (incidents audio). */
+function persistLog(msg: string) {
+  try {
+    appendFileSync(join(app.getPath('userData'), 'minute.log'), `[${new Date().toISOString()}] audio: ${msg.replace(/\s+/g, ' ').slice(0, 400)}\n`);
+  } catch {
+    /* disque indisponible */
+  }
+}
+
 // Journal des erreurs imprévues (userData/minute.log) au lieu d'une boîte de dialogue bloquante.
 function logError(kind: string, err: unknown) {
   const line = `[${new Date().toISOString()}] ${kind}: ${err instanceof Error ? err.stack ?? err.message : String(err)}\n`;
@@ -719,6 +728,11 @@ function wireIpc() {
   handle('recorder:pause', () => recorder.pause());
   handle('recorder:resume', () => recorder.resume());
   handle('recorder:bookmark', (_e, label?: string) => recorder.bookmark(label));
+  // bouton « Reconnecter » : rouvre la capture du son de l'ordinateur (Windows), avec geste utilisateur
+  handle('recorder:reconnectSystem', async () => {
+    persistLog('son de l’ordinateur : reconnexion demandée à la main');
+    return engineRefreshLoopback().catch(() => false);
+  });
 
   handle('ai:run', (_e, req: AiRequest) =>
     runAi(req, (ev) => {
@@ -847,6 +861,8 @@ function wireIpc() {
     if (!fromEngine(e)) return;
     console.log('[engine]', msg);
     diagLog('moteur', String(msg));
+    // coupures du son de l'ordinateur : gardées dans minute.log (survivent au redémarrage, visibles dans le rapport)
+    if (/^(son de l’ordinateur|périphériques audio)/.test(String(msg))) persistLog(String(msg));
   });
 }
 

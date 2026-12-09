@@ -367,6 +367,8 @@ export interface MinuteAPI {
     pause(): Promise<void>;
     resume(): Promise<void>;
     bookmark(label?: string): Promise<void>;
+    /** Windows : rouvre la capture du son de l'ordinateur ; faux si rien n'a été rouvert */
+    reconnectSystem(): Promise<boolean>;
   };
   ai: {
     run(req: AiRequest): Promise<string>;

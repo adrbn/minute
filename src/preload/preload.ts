@@ -44,6 +44,7 @@ const api: MinuteAPI = {
     pause: () => invoke('recorder:pause'),
     resume: () => invoke('recorder:resume'),
     bookmark: (label) => invoke('recorder:bookmark', label),
+    reconnectSystem: () => invoke('recorder:reconnectSystem'),
   },
   ai: {
     run: (req) => invoke('ai:run', req),
