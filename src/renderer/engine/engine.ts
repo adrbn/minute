@@ -131,6 +131,13 @@ let levelTimer: number | null = null;
  * parfaitement muette depuis 1 min alors qu'on parle au micro.
  */
 const sys = { mode: 'off' as EngineStartOptions['systemMode'], lastSound: 0, lastMicSpeech: 0, lastRefresh: 0, refreshes: 0, warned: false };
+/**
+ * Capture du son de l'ordinateur COUPÉE (piste terminée : partage d'écran, écran verrouillé, casque Bluetooth
+ * passé en « mains libres »…) : on la rouvre seule, 1 s, 3 s, 10 s puis toutes les 30 s tant qu'on enregistre.
+ */
+const reopen = { attempts: 0, timer: 0, endedAt: 0 };
+const REOPEN_DELAYS = [1000, 3000, 10_000];
+const REOPEN_EVERY = 30_000;
 /** au-dessus : quelque chose joue (même un souffle) ; en dessous : silence numérique */
 const SYS_SOUND = 0.0003;
 /** chaque démarrage / arrêt incrémente la génération : un démarrage dépassé s'annule de lui-même */
@@ -300,7 +307,9 @@ async function start(o: EngineStartOptions): Promise<{ me: boolean; them: boolea
         Object.assign(sys, { mode: 'display', lastSound: now, lastMicSpeech: 0, lastRefresh: now, refreshes: 0, warned: false });
         navigator.mediaDevices.ondevicechange = () => {
           // sortie audio changée : la capture doit suivre (le process principal la rouvre avec un « geste »)
-          if (!stopped && gen === generation && sys.mode === 'display') setTimeout(() => bridge.requestLoopback(), 1000);
+          if (stopped || gen !== generation || sys.mode !== 'display') return;
+          void logAudioOutputs('périphériques audio changés');
+          setTimeout(() => bridge.requestLoopback(), 1000);
         };
         result.them = true;
       } else {
@@ -329,9 +338,55 @@ async function start(o: EngineStartOptions): Promise<{ me: boolean; them: boolea
 }
 
 function watchLoopbackEnd(stream: MediaStream, gen: number) {
-  stream.getAudioTracks()[0].onended = () => {
-    if (!stopped && gen === generation) bridge.status('them', false, 'Capture du son de l’ordinateur interrompue');
+  const track = stream.getAudioTracks()[0];
+  track.onended = () => {
+    if (stopped || gen !== generation) return;
+    reopen.endedAt = Date.now();
+    void logAudioOutputs(`son de l’ordinateur : capture coupée par le système (piste « ${track.label || '?'} »)`);
+    bridge.status('them', false, 'Capture du son de l’ordinateur interrompue — reconnexion…');
+    scheduleReopen(gen);
   };
+}
+
+function loopbackLive(): boolean {
+  return pipes.them?.stream?.getAudioTracks()[0]?.readyState === 'live';
+}
+
+/** Relance la capture coupée, avec des délais croissants, jusqu'à ce qu'elle reparte (ou qu'on arrête). */
+function scheduleReopen(gen: number) {
+  if (reopen.timer || stopped || gen !== generation) return;
+  const delay = REOPEN_DELAYS[reopen.attempts] ?? REOPEN_EVERY;
+  reopen.timer = window.setTimeout(() => {
+    reopen.timer = 0;
+    if (stopped || gen !== generation || loopbackLive()) return;
+    reopen.attempts++;
+    bridge.log(`son de l’ordinateur : tentative de reconnexion ${reopen.attempts}`);
+    bridge.requestLoopback();
+    // la réouverture passe par le process principal : on vérifie un peu plus tard qu'elle a pris
+    window.setTimeout(() => {
+      if (stopped || gen !== generation || loopbackLive()) return;
+      if (reopen.attempts === REOPEN_DELAYS.length) {
+        bridge.status('them', false, 'Capture du son de l’ordinateur interrompue. Nouvel essai toutes les 30 s — ou cliquez sur « Reconnecter ».');
+      }
+      scheduleReopen(gen);
+    }, 4000);
+  }, delay);
+}
+
+function cancelReopen() {
+  if (reopen.timer) clearTimeout(reopen.timer);
+  Object.assign(reopen, { attempts: 0, timer: 0, endedAt: 0 });
+}
+
+/** Journal : sorties audio vues par le système, pour comprendre une coupure (ex. casque passé en « mains libres »). */
+async function logAudioOutputs(prefix: string) {
+  try {
+    const outs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audiooutput');
+    const def = outs.find((d) => d.deviceId === 'default')?.label || '?';
+    bridge.log(`${prefix} — sortie par défaut : ${def} (${outs.length} sorties)`);
+  } catch {
+    bridge.log(prefix);
+  }
 }
 
 /** Capture du son de l'ordinateur muette depuis 1 min alors qu'on parle au micro : on la rouvre. */
@@ -379,7 +434,10 @@ async function refreshLoopback(): Promise<boolean> {
       t.stop();
     });
     watchLoopbackEnd(s, gen);
-    bridge.log('son de l’ordinateur : capture rouverte');
+    const after = reopen.endedAt ? ` après ${Math.round((Date.now() - reopen.endedAt) / 1000)} s de coupure` : '';
+    bridge.log(`son de l’ordinateur : capture rouverte${after}`);
+    if (reopen.endedAt) bridge.status('them', true);
+    cancelReopen();
     return true;
   } catch (e) {
     bridge.log(`son de l’ordinateur : réouverture impossible (${(e as Error).message})`);
@@ -391,6 +449,7 @@ async function stop(notify = true) {
   generation++;
   stopped = true;
   sys.mode = 'off';
+  cancelReopen();
   navigator.mediaDevices.ondevicechange = null;
   if (levelTimer) clearInterval(levelTimer);
   levelTimer = null;

@@ -318,12 +318,19 @@ export function MeetingView({
         <div className="notice error">
           <AlertTriangle />
           <span className="grow">{ch?.me.ok === false ? ch.me.error : ch?.them.error}</span>
-          <button
-            className="btn small"
-            onClick={() => void minute.windows.openPrivacySettings(ch?.me.ok === false ? 'microphone' : 'audio')}
-          >
-            {t('Autorisations')}
-          </button>
+          {ch?.me.ok !== false && info.platform === 'win32' ? (
+            // Windows : le son de l'ordinateur ne dépend d'aucune autorisation — on rouvre la capture
+            <button className="btn small" onClick={() => void minute.recorder.reconnectSystem()}>
+              {t('Reconnecter')}
+            </button>
+          ) : (
+            <button
+              className="btn small"
+              onClick={() => void minute.windows.openPrivacySettings(ch?.me.ok === false ? 'microphone' : 'audio')}
+            >
+              {t('Autorisations')}
+            </button>
+          )}
         </div>
       )}
       {!isLive && pendingCount > 0 && (
