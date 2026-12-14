@@ -575,7 +575,7 @@ export class Recorder {
       if (idx < 0) break;
       const job = this.queue[idx];
       // hors ligne : pas de quota, donc pas de groupage
-      const { jobs, hold } = sttModeOf(settings().get()) === 'server' ? { jobs: [job], hold: 0 } : this.packFor(idx);
+      const { jobs, hold } = sttModeOf(settings().get()) === 'server' ? { jobs: [job], hold: 0 } : this.packFor(idx, this.goesLocal(job));
       if (hold > 0) {
         held.add(job.meetingId + job.ch);
         holdMs = Math.min(holdMs, hold);
@@ -602,7 +602,7 @@ export class Recorder {
         break;
       }
       this.queue = this.queue.filter((j) => !jobs.includes(j));
-      if (route.kind === 'groq' && jobs.length > 1) void this.runPack(jobs, dur, route);
+      if (route.kind !== 'server' && jobs.length > 1) void this.runPack(jobs, dur, route);
       else {
         // un groupe prévu pour Groq mais parti ailleurs : les autres phrases restent dans la file
         this.queue.push(...jobs.filter((j) => j !== job));
@@ -619,14 +619,33 @@ export class Recorder {
    * celles d'une même voix, ou de voix qui parlent la même langue (Whisper traduirait sinon).
    * `hold` : attendre un peu la phrase suivante pour remplir la requête.
    */
-  private packFor(idx: number): { jobs: Job[]; hold: number } {
+  private packFor(idx: number, local = false): { jobs: Job[]; hold: number } {
     const head = this.queue[idx];
-    if (settings().get().privacyMode || this.budget.tier === 'paid' || head.solo) return { jobs: [head], hold: 0 };
+    if (head.solo) return { jobs: [head], hold: 0 };
+    // moteur local : Whisper traite toujours 30 s d'un coup, une phrase de 5 s coûte autant qu'un groupe de 28 s
+    if (local) return { jobs: this.sameVoicePack(head), hold: 0 };
+    if (settings().get().privacyMode || this.budget.tier === 'paid') return { jobs: [head], hold: 0 };
     const same = this.queue.filter((j) => j.meetingId === head.meetingId && j.ch === head.ch && !j.solo);
     const other = OTHER_MODEL[settings().get().sttModel];
     const pressure = Math.min(this.budget.pressure(), other ? this.budgetFor(other).pressure() : 1);
     // dès qu'une autre phrase du même canal attend, elle part avec : moins de requêtes, moins de 10 s facturées pour 5 s
     if (pressure < 0.35 && same.length < 2) return { jobs: [head], hold: 0 };
+    const jobs = this.sameVoicePack(head);
+    const total = jobs.reduce((a, j) => a + fileDuration(j.file), 0) + (jobs.length - 1) * 0.5;
+    // en réunion, quota serré : quelques secondes de plus pour atteindre les 10 s facturées de toute façon
+    const age = Date.now() - head.at;
+    if (this.state.meetingId === head.meetingId && pressure >= 0.35 && total < 10 && head.at && age < 6000) {
+      return { jobs: [], hold: 6000 - age };
+    }
+    return { jobs, hold: 0 };
+  }
+
+  /**
+   * Phrases qui suivent `head` dans la file, même réunion, même canal : au plus 8 et 28 s, et seulement
+   * la même voix ou une voix de même langue (Whisper traduirait sinon).
+   */
+  private sameVoicePack(head: Job): Job[] {
+    const same = this.queue.filter((j) => j.meetingId === head.meetingId && j.ch === head.ch && !j.solo);
     const langOf = (j: Job) => (j.spk ? this.langOf.get(`${j.meetingId}:${j.spk}`) : undefined);
     const headLang = langOf(head);
     const jobs = [head];
@@ -640,12 +659,16 @@ export class Recorder {
       jobs.push(j);
       total += d + 0.5;
     }
-    // en réunion, quota serré : quelques secondes de plus pour atteindre les 10 s facturées de toute façon
-    const age = Date.now() - head.at;
-    if (this.state.meetingId === head.meetingId && pressure >= 0.35 && total < 10 && head.at && age < 6000) {
-      return { jobs: [], hold: 6000 - age };
-    }
-    return { jobs, hold: 0 };
+    return jobs;
+  }
+
+  /** La prochaine requête partira vers le moteur local (mode confidentiel, ou relais quand Groq fait attendre). */
+  private goesLocal(head: Job): boolean {
+    const cfg = settings().get();
+    if (cfg.privacyMode) return true;
+    if (sttModeOf(cfg) === 'server' || !this.localRelayReady()) return false;
+    const r = this.remoteRoute(fileDuration(head.file));
+    return r.route.kind === 'groq' && r.wait > LOCAL_RELAY_AFTER;
   }
 
   /** Serveur personnel utilisable maintenant (mode hors ligne, configuré, pas en mode confidentiel, pas en panne récente). */
@@ -817,7 +840,7 @@ export class Recorder {
   }
 
   /** Plusieurs phrases d'un même canal en une seule requête Groq (cf. packFor). */
-  private async runPack(jobs: Job[], dur: number, route: Extract<Route, { kind: 'groq' }>) {
+  private async runPack(jobs: Job[], dur: number, route: Exclude<Route, { kind: 'server' }>) {
     const head = jobs[0];
     const key = settings().secret('groq');
     const busyKey = head.meetingId + head.ch;
@@ -826,21 +849,24 @@ export class Recorder {
     for (const j of jobs) this.inflightSegs.add(j.segId);
     try {
       const cfg = settings().get();
-      if (!key) throw new SttError(t('Clé Groq manquante'), 'auth');
+      if (!key && route.kind === 'groq') throw new SttError(t('Clé Groq manquante'), 'auth');
       const present = jobs.filter((j) => existsSync(j.file));
       for (const j of jobs) if (!present.includes(j)) this.finalize(j, '');
       if (!present.length) return;
       const { wav, spans } = packWavs(present.map((j) => readFileSync(j.file)));
       const prompt = buildPrompt(this.vocabFor(head.meetingId), this.recentText(head.meetingId, head.ch));
-      route.budget.record(dur);
-      let r = await transcribe(key, wav, { model: route.model, language: cfg.language, prompt, words: true, timeoutMs: 60_000 }, route.budget);
-      const expected = cfg.languages?.length ? cfg.languages : ['fr', 'en', 'it'];
-      if (cfg.language === 'auto' && r.language && !expected.includes(r.language)) {
-        diagLog('langue', `« ${r.language} » inattendue (groupe) : nouvelle transcription en « ${expected[0]} »`);
+      const send = (language: string) => {
+        if (route.kind === 'local') return transcribeLocal(wav, { model: cfg.localModel, language, prompt, words: true });
         route.budget.record(dur);
-        r = await transcribe(key, wav, { model: route.model, language: expected[0], prompt, words: true, timeoutMs: 60_000 }, route.budget);
+        return transcribe(key!, wav, { model: route.model, language, prompt, words: true, timeoutMs: 60_000 }, route.budget);
+      };
+      let r = await send(cfg.language);
+      const expected = cfg.languages?.length ? cfg.languages : ['fr', 'en', 'it'];
+      if (route.kind === 'groq' && cfg.language === 'auto' && r.language && !expected.includes(r.language)) {
+        diagLog('langue', `« ${r.language} » inattendue (groupe) : nouvelle transcription en « ${expected[0]} »`);
+        r = await send(expected[0]);
       }
-      diagLog('groupage', `${present.length} phrases en une requête (${dur.toFixed(1)} s)`);
+      diagLog('groupage', `${present.length} phrases en une requête ${route.kind === 'local' ? 'locale ' : ''}(${dur.toFixed(1)} s)`);
       this.failures = 0;
       if (this.state.notice && this.state.notice.kind !== 'error' && !this.noticeIs('silence')) {
         this.notice('info', null);
@@ -860,11 +886,16 @@ export class Recorder {
       this.queue.unshift(...jobs);
       if (this.modeChanged(route)) {
         // mode changé pendant l'envoi : les phrases repartent simplement par le nouveau mode
+      } else if (route.kind === 'local' && !settings().get().privacyMode) {
+        // relais local en échec : les phrases retournent attendre Groq ; nouvel essai local dans 10 min
+        this.localDownUntil = Date.now() + 10 * 60_000;
+        this.localRelaying = false;
+        diagLog('quota', `relais local impossible (${err.message}) : retour à Groq`);
       } else if (err.kind === 'auth') {
         this.authBlocked = true;
         this.notice('error', t('Clé Groq manquante ou refusée — ouvrez les Réglages. Vos phrases sont gardées en attente.'));
       } else if (err.kind === 'rate') {
-        route.budget.block(err.retryAfterMs);
+        if (route.kind === 'groq') route.budget.block(err.retryAfterMs);
       } else if (err.kind !== 'bad') {
         for (const j of jobs) j.tries++;
         this.failures++;
