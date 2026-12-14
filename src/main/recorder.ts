@@ -16,7 +16,10 @@ import type {
 } from '../shared/types';
 import { cleanResult, buildPrompt, isEcho, overlapping } from './filters';
 import { Budget, SttError, transcribe } from './groq';
-import { transcribeLocal } from './localStt';
+import { installedSize, transcribeLocal } from './localStt';
+
+/** Groq fait attendre plus que ça : les phrases partent vers le moteur local (s'il est installé). */
+const LOCAL_RELAY_AFTER = 20_000;
 import { diagLog } from './diag';
 import { locale, t } from '../shared/i18n';
 import { Voices } from './voices';
@@ -105,6 +108,8 @@ export class Recorder {
   }
   /** serveur personnel injoignable : les phrases attendent jusqu'à cette date avant un nouvel essai */
   private serverDownUntil = 0;
+  /** moteur local en échec comme relais de Groq : on attend Groq jusqu'à cette date */
+  private localDownUntil = 0;
   private queue: Job[] = [];
   private inflight = 0;
   private busy = new Set<string>();
@@ -528,6 +533,7 @@ export class Recorder {
     this.authBlocked = false;
     this.holdUntil = 0;
     this.serverDownUntil = 0;
+    this.localDownUntil = 0;
     if (this.state.notice?.kind === 'error') this.notice('info', null);
     this.pump();
   }
@@ -619,7 +625,8 @@ export class Recorder {
     const same = this.queue.filter((j) => j.meetingId === head.meetingId && j.ch === head.ch && !j.solo);
     const other = OTHER_MODEL[settings().get().sttModel];
     const pressure = Math.min(this.budget.pressure(), other ? this.budgetFor(other).pressure() : 1);
-    if (pressure < 0.35 && same.length < 3) return { jobs: [head], hold: 0 };
+    // dès qu'une autre phrase du même canal attend, elle part avec : moins de requêtes, moins de 10 s facturées pour 5 s
+    if (pressure < 0.35 && same.length < 2) return { jobs: [head], hold: 0 };
     const langOf = (j: Job) => (j.spk ? this.langOf.get(`${j.meetingId}:${j.spk}`) : undefined);
     const headLang = langOf(head);
     const jobs = [head];
@@ -654,6 +661,25 @@ export class Recorder {
    * retour). En ligne : le modèle Groq choisi, sinon l'autre modèle Groq, qui a son propre quota, s'il peut partir plus tôt.
    */
   private route(dur: number): { route: Route; wait: number; budget?: Budget } {
+    const r = this.remoteRoute(dur);
+    // Groq fait attendre (quota gratuit) : le moteur local, s'il est installé, transcrit sans limite
+    if (r.route.kind === 'groq' && r.wait > LOCAL_RELAY_AFTER && this.localRelayReady()) {
+      if (!this.localRelaying) diagLog('quota', `Groq en attente ${Math.round(r.wait / 1000)} s : relais par le moteur local`);
+      this.localRelaying = true;
+      return { route: { kind: 'local' }, wait: 0 };
+    }
+    if (r.route.kind === 'groq' && r.wait <= 0) this.localRelaying = false;
+    return r;
+  }
+
+  private localRelaying = false;
+
+  /** Moteur local utilisable comme relais : modèle installé, pas en échec récent. */
+  private localRelayReady(): boolean {
+    return installedSize(settings().get().localModel) > 0 && Date.now() >= this.localDownUntil;
+  }
+
+  private remoteRoute(dur: number): { route: Route; wait: number; budget?: Budget } {
     if (settings().get().privacyMode) return { route: { kind: 'local' }, wait: 0 };
     if (sttModeOf(settings().get()) === 'server') {
       // l'adresse existe : pump() s'arrête avant sinon (sttMissing)
@@ -758,6 +784,11 @@ export class Recorder {
       } else if (route.kind === 'server') {
         // serveur personnel en panne : la phrase attend son retour
         this.serverFailed(err);
+      } else if (route.kind === 'local' && !settings().get().privacyMode) {
+        // relais local en échec : la phrase retourne attendre Groq ; nouvel essai local dans 10 min
+        this.localDownUntil = Date.now() + 10 * 60_000;
+        this.localRelaying = false;
+        diagLog('quota', `relais local impossible (${err.message}) : retour à Groq`);
       } else if (err.kind === 'auth') {
         this.authBlocked = true;
         this.notice('error', t('Clé Groq manquante ou refusée — ouvrez les Réglages. Vos phrases sont gardées en attente.'));
