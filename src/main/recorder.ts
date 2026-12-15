@@ -574,8 +574,14 @@ export class Recorder {
       const idx = this.queue.findIndex((j) => !this.busy.has(j.meetingId + j.ch) && !held.has(j.meetingId + j.ch));
       if (idx < 0) break;
       const job = this.queue[idx];
+      const local = sttModeOf(settings().get()) !== 'server' && this.goesLocal(job);
+      if (local && !settings().get().privacyMode && this.localInflight >= 1) {
+        // un seul relais local à la fois : l'autre place reste à Groq, retenté dès qu'il le permet
+        holdMs = Math.min(holdMs, Math.max(1000, this.remoteRoute(fileDuration(job.file)).wait));
+        break;
+      }
       // hors ligne : pas de quota, donc pas de groupage
-      const { jobs, hold } = sttModeOf(settings().get()) === 'server' ? { jobs: [job], hold: 0 } : this.packFor(idx, this.goesLocal(job));
+      const { jobs, hold } = sttModeOf(settings().get()) === 'server' ? { jobs: [job], hold: 0 } : this.packFor(idx, local);
       if (hold > 0) {
         held.add(job.meetingId + job.ch);
         holdMs = Math.min(holdMs, hold);
@@ -696,6 +702,8 @@ export class Recorder {
   }
 
   private localRelaying = false;
+  /** requêtes en cours vers le moteur local */
+  private localInflight = 0;
 
   /** Moteur local utilisable comme relais : modèle installé, pas en échec récent. */
   private localRelayReady(): boolean {
@@ -761,6 +769,7 @@ export class Recorder {
     const key = settings().secret('groq');
     const busyKey = job.meetingId + job.ch;
     this.inflight++;
+    if (route.kind === 'local') this.localInflight++;
     this.busy.add(busyKey);
     this.inflightSegs.add(job.segId);
     try {
@@ -833,6 +842,7 @@ export class Recorder {
       }
     } finally {
       this.inflight--;
+      if (route.kind === 'local') this.localInflight--;
       this.busy.delete(busyKey);
       this.inflightSegs.delete(job.segId);
       this.pump();
@@ -845,6 +855,7 @@ export class Recorder {
     const key = settings().secret('groq');
     const busyKey = head.meetingId + head.ch;
     this.inflight++;
+    if (route.kind === 'local') this.localInflight++;
     this.busy.add(busyKey);
     for (const j of jobs) this.inflightSegs.add(j.segId);
     try {
@@ -906,6 +917,7 @@ export class Recorder {
       }
     } finally {
       this.inflight--;
+      if (route.kind === 'local') this.localInflight--;
       this.busy.delete(busyKey);
       for (const j of jobs) this.inflightSegs.delete(j.segId);
       this.pump();

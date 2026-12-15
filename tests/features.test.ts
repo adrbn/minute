@@ -9,7 +9,7 @@ import { homedir } from 'node:os';
 import { retrieve } from '../src/main/retrieval';
 import { Voices, type VoiceStore } from '../src/main/voices';
 import { packWavs, splitPacked } from '../src/main/pack';
-import { Budget, parseGroqDuration, sttEndpoint } from '../src/main/groq';
+import { Budget, PROBE_EVERY, parseGroqDuration, sttEndpoint } from '../src/main/groq';
 import { planLongSummary } from '../src/main/ai';
 import { planReassign } from '../src/main/reassign';
 import { pcm16ToWav } from '../src/main/wav';
@@ -472,8 +472,11 @@ test('quota Groq : le budget suit le reste réel annoncé par Groq (même clé p
   assert.equal(day.delayFor(4, 'final'), 0);
   const last = new Budget();
   last.observeHeaders(headers(7200, 3));
-  assert.ok(last.delayFor(4, 'final') > 3_600_000);
+  // estimation seule : on retente Groq au bout d'une minute au plus (un vrai 429 fera attendre plus)
+  assert.equal(last.delayFor(4, 'final'), PROBE_EVERY);
   assert.equal(last.lastReason, 'day');
+  last.block(2 * 3_600_000);
+  assert.ok(last.delayFor(4, 'final') > 3_600_000); // refus réel de Groq (retry-after) : respecté tel quel
 });
 
 test('serveur personnel : l’adresse saisie donne toujours la bonne route OpenAI', () => {
