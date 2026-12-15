@@ -165,6 +165,9 @@ export function parseGroqDuration(s: string | null): number {
   return found ? ms : NaN;
 }
 
+/** Au plus une minute sans retenter Groq quand seule notre estimation du quota fait attendre. */
+export const PROBE_EVERY = 60_000;
+
 export class Budget {
   private rpm = 20;
   private ash = 7200;
@@ -191,11 +194,19 @@ export class Budget {
     return this.audio.reduce((a, b) => a + b.sec, 0);
   }
 
-  /** Délai (ms) avant de pouvoir envoyer ; 0 = maintenant. */
+  /**
+   * Délai (ms) avant de pouvoir envoyer ; 0 = maintenant. Notre estimation du quota ne tient jamais Groq
+   * à l'écart plus d'une minute : on réessaie, et seul un vrai refus (429 + retry-after) fait attendre plus.
+   */
   delayFor(durationSec: number, priority: Priority): number {
     const now = Date.now();
-    this.prune(now);
     if (now < this.blockedUntil) return this.blockedUntil - now;
+    const est = this.estimate(durationSec, priority, now);
+    return est === Infinity ? est : Math.min(est, PROBE_EVERY);
+  }
+
+  private estimate(durationSec: number, priority: Priority, now: number): number {
+    this.prune(now);
     const billed = Math.max(10, durationSec);
     // requêtes du jour presque épuisées : on garde les dernières pour les vraies transcriptions
     if (this.day && now < this.day.resetAt) {

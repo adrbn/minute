@@ -233,7 +233,10 @@ export function stopLocal() {
 app.on('will-quit', stopLocal);
 
 /** Même contrat que la transcription Groq : texte + indices de confiance. */
-export async function transcribeLocal(wav: Buffer, opts: { model: LocalModel; language: string; prompt: string }): Promise<SttResult> {
+export async function transcribeLocal(
+  wav: Buffer,
+  opts: { model: LocalModel; language: string; prompt: string; words?: boolean },
+): Promise<SttResult> {
   try {
     await startLocal(opts.model);
   } catch (e) {
@@ -242,7 +245,8 @@ export async function transcribeLocal(wav: Buffer, opts: { model: LocalModel; la
   const fd = new FormData();
   fd.append('file', new Blob([new Uint8Array(wav)], { type: 'audio/wav' }), 'audio.wav');
   fd.append('temperature', '0');
-  fd.append('response_format', 'json');
+  // `words` : phrases groupées, il faut les horodatages pour rendre à chacune son texte
+  fd.append('response_format', opts.words ? 'verbose_json' : 'json');
   if (opts.language && opts.language !== 'auto') fd.append('language', opts.language);
   else fd.append('language', 'auto');
   if (opts.prompt) fd.append('prompt', opts.prompt);
@@ -253,8 +257,22 @@ export async function transcribeLocal(wav: Buffer, opts: { model: LocalModel; la
     throw new SttError(t('Moteur local indisponible ({error})', { error: (e as Error).message }), 'server');
   }
   if (!res.ok) throw new SttError(t('Moteur local : erreur {status}', { status: res.status }), 'server');
-  const json = (await res.json()) as { text?: string };
-  return { text: (json.text ?? '').trim(), noSpeech: 0, avgLogprob: 0, compression: 1 };
+  const json = (await res.json()) as {
+    text?: string;
+    segments?: { start?: number; end?: number; text?: string; words?: { start?: number; end?: number }[] }[];
+  };
+  const text = (json.text ?? '').trim();
+  if (!opts.words) return { text, noSpeech: 0, avgLogprob: 0, compression: 1 };
+  const segs = json.segments ?? [];
+  return {
+    text,
+    noSpeech: 0,
+    avgLogprob: 0,
+    compression: 1,
+    // indices de confiance neutres : mêmes filtres qu'une phrase seule en local
+    segments: segs.map((s) => ({ start: s.start ?? 0, end: s.end ?? 0, text: s.text ?? '', noSpeech: 0, avgLogprob: 0, compression: 1 })),
+    words: segs.flatMap((s) => s.words ?? []).map((w) => ({ start: w.start ?? 0, end: w.end ?? 0 })),
+  };
 }
 
 /** Taille d'un modèle installé (Mo), pour l'affichage. */
